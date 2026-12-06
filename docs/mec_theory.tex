@@ -1,0 +1,922 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{bm}
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{tikz}
+\usetikzlibrary{calc,arrows.meta,decorations.markings}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cleveref}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}[proposition]{Lemma}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\vect}[1]{\bm{#1}}
+\newcommand{\B}{\vect{B}}
+\newcommand{\Hv}{\vect{H}}
+\newcommand{\n}{\vect{n}}
+\newcommand{\e}{\vect{e}}
+\newcommand{\x}{\vect{x}}
+\newcommand{\zhat}{\hat{\vect{z}}}
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\muo}{\mu_0}
+
+\title{A Mesh-Derived Magnetic Equivalent Circuit for a\\
+Permanent-Magnet Machine: Theory of the Method}
+\author{Companion to the corrected MATLAB implementation\\
+\small(\texttt{extract\_mesh\_mec.m}, \texttt{prepare\_mec\_operating\_point.m}, \texttt{solve\_mesh\_mec.m} and helpers)}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note sets out the mathematical basis of a magnetic equivalent circuit
+(MEC) built directly from a FEMM finite-element mesh. The aim is to combine
+the speed and physical transparency of a magnetic circuit with the
+geometric fidelity of finite elements, without hand-chosen flux paths.
+Each triangle carries
+one magnetic scalar potential, and each shared edge is a flux branch.
+Starting from two-dimensional magnetostatics, we derive the branch law,
+explain why circumcentric dual points make the network the dual of FEMM's
+own first-order vector-potential discretisation, and show how magnets,
+windings, periodic boundaries, rotor motion and nonlinear iron enter the
+network consistently. We also derive the post-processing: reconstruction of
+the flux density, the vector potential and flux linkage, Maxwell-stress
+torque, and the alignment of the $dq$ frame. Results against the supplied
+FEMM solution close the note.
+\end{abstract}
+
+\tableofcontents
+
+%=====================================================================
+\section{Motivation}\label{sec:motivation}
+%=====================================================================
+
+\subsection{The gap between lumped circuits and finite elements}
+
+Designers of electrical machines usually work with two kinds of magnetic
+model, and each has a weakness the other avoids.
+
+\paragraph{Classical lumped MECs} divide the machine into a few dozen flux
+tubes (tooth, yoke, magnet, air-gap and leakage paths), each with a
+reluctance from simple geometry. They are fast, transparent and easy to
+put inside optimisation loops or circuit simulators. But the topology is
+chosen by hand, and so are the assumed flux paths. Leakage around tooth
+tips, fringing at slot openings and local saturation in bridges and
+corners must be guessed or fitted. The model is only as good as the
+designer's picture of where the flux goes, and that picture changes with
+load, rotor position and saturation.
+
+\paragraph{Finite-element analysis} (here FEMM) makes no such assumptions.
+It resolves the field wherever the mesh does, and is the reference for
+accuracy. The price is a full nonlinear field solution for every operating
+point. Moving the rotor needs either remeshing or a special air-gap
+treatment, and the solution is a vector potential on nodes, which says
+little directly about which path carries which flux or why. Studies that
+need hundreds or thousands of operating points (torque--angle and
+current-angle maps, flux-linkage tables for $dq$ models, ripple and cogging
+studies, sensitivity analysis, coupling to drive simulations) become
+expensive, and the physical reasoning gets lost in post-processing.
+
+\subsection{What a mesh-derived MEC offers}
+
+The approach in this note sits between the two. It keeps the
+\emph{structure} of a magnetic circuit (potentials, reluctances, MMF
+sources, flux per branch) but takes its \emph{topology and geometry} from
+the finite-element mesh rather than from a designer's sketch:
+\begin{itemize}
+  \item \textbf{No assumed flux paths.} Every triangle is a node and every
+        shared edge a reluctance, so leakage, fringing and local saturation
+        emerge from the solution instead of being guessed. The network has
+        the same spatial resolution as the FEMM model.
+  \item \textbf{One geometry.} The MEC is built from the \texttt{.fem} and
+        \texttt{.ans} files the designer already has: same mesh,
+        materials, circuits and boundaries. No second geometry has to be
+        drawn and kept up to date.
+  \item \textbf{Cheap operating points.} Each nonlinear iteration is one
+        sparse, symmetric, positive-definite solve. Rotor motion changes
+        only the few thousand gap links; currents change only the source
+        vector; the rest of the network is reused. On the 63,262-triangle
+        model here, a converged nonlinear solve takes a few seconds even in
+        Octave, and a sweep is warm-started point to point.
+  \item \textbf{Physical transparency.} Results come out as branch fluxes,
+        MMF drops and reluctances. Questions such as ``how much flux leaks
+        through this slot opening'' or ``which bridge saturates first'' are
+        read off directly, by summing branches or inspecting cells.
+  \item \textbf{A route to reduced models.} Cells can be grouped and their
+        reluctances combined in series or parallel. That gives a lumped MEC
+        whose parameters are traceable to the field solution rather than
+        fitted, and whose accuracy can be checked against the full network.
+  \item \textbf{A natural home for sources.} In the scalar-potential form,
+        magnets and coils both appear as MMFs, the native language of
+        magnetic-circuit design. Changing a magnet grade, its
+        magnetisation pattern or the ampere-turns of a coil is a change of
+        source terms only.
+\end{itemize}
+
+\subsection{Why the theory matters}
+
+A network built from a mesh is not automatically a faithful model. The
+original implementation of this method used intuitive choices that are
+each reasonable on their own: centroid-to-centroid flux paths, equal
+splitting of each path between cells, one filament per coil side, and
+wrapping rotor cells back into the sector. Together they gave a 14\%
+flux-density error, a torque more than ten times FEMM's at no load,
+violations of Ampère's law, and torques that jumped by tens of
+newton-metres with a one-degree rotation. Each of these is a failure of
+mathematical consistency, not of numerical precision, and none can be
+fixed by tuning.
+
+The rest of this note therefore derives every ingredient from the field
+equations. It shows which choices make the network:
+\begin{itemize}
+  \item \emph{consistent}: exact for uniform fields (\cref{prop:consistency});
+  \item \emph{dual to FEMM}: the same discrete Hodge star as FEMM's P1
+        formulation (\cref{eq:dual}), so the two converge to the same field
+        and can cross-check each other;
+  \item \emph{conservative}: exact flux balance per cell, and exact
+        Ampère's law on every loop including those around the periodic
+        sector (\cref{prop:images});
+  \item \emph{symmetric under motion}: exactly invariant under rotation by
+        one sector.
+\end{itemize}
+With these properties the MEC agrees with FEMM to 4\% in flux density and
+0.5\% in stator vector potential, using the same mesh. It keeps the speed
+and transparency that motivate a circuit model in the first place.
+
+%=====================================================================
+\section{Scope and overview}
+%=====================================================================
+
+The machine is modelled in two dimensions over one periodic sector
+(here \SI{180}{\degree} of a 20-pole, 12-slot surface-magnet machine).
+FEMM solves the problem with a nodal vector potential $A_z$ on first-order
+triangles. The MEC solves the same physics with a different unknown: a
+magnetic scalar potential $\psi$ per triangle, linked by reluctances across
+shared edges. The appeal of the network form is that it is a sparse,
+symmetric, positive-definite linear system per nonlinear iteration, with
+sources, reluctances and topology that are easy to modify (rotor position,
+currents, material) without remeshing.
+
+The method has five ingredients, each treated below:
+\begin{enumerate}[label=(\roman*)]
+  \item a finite-volume discretisation of $\nabla\cdot\B=0$ on the dual of
+        the FEMM mesh (\cref{sec:network});
+  \item sources: magnet coercivity (\cref{sec:pm}) and winding currents
+        through a reduced scalar potential (\cref{sec:winding});
+  \item boundary conditions: flux-tangent outer boundary, periodic sector
+        cuts, and a sliding rotor/stator interface (\cref{sec:bc,sec:motion});
+  \item nonlinear iron by a Newton-type linearisation (\cref{sec:nonlinear});
+  \item post-processing: $\B$, $A_z$, flux linkage, torque and the $dq$
+        frame (\cref{sec:post,sec:dq}).
+\end{enumerate}
+
+%=====================================================================
+\section{The field problem}\label{sec:field}
+%=====================================================================
+
+\subsection{Two-dimensional magnetostatics}
+
+In a planar problem all fields lie in the $xy$ plane and are uniform along
+$z$ over the stack length $L$. Maxwell's magnetostatic equations are
+\begin{equation}
+  \nabla\cdot\B = 0, \qquad \nabla\times\Hv = J_z\,\zhat ,
+  \label{eq:maxwell}
+\end{equation}
+with the constitutive law
+\begin{equation}
+  \B = \muo\mu_r\left(\Hv + H_c\,\vect{m}\right),
+  \label{eq:constitutive}
+\end{equation}
+where $\vect{m}$ is the unit magnetisation direction and $H_c$ the
+coercivity of a permanent magnet ($H_c=0$ elsewhere). This is FEMM's model
+of a linear magnet: remanence $B_r=\muo\mu_rH_c$ (here
+$\mu_r=1.05$, $H_c=\SI{757.9}{kA/m}$, so $B_r\approx\SI{1.0}{T}$). In iron,
+$\mu_r$ depends on $|\B|$ through the tabulated $B$--$H$ curve.
+
+\subsection{Two equivalent potentials}
+
+\paragraph{Vector potential (FEMM).} $\nabla\cdot\B=0$ is satisfied
+identically by $\B=\nabla\times(A_z\zhat)$, that is
+\begin{equation}
+  B_x = \frac{\partial A_z}{\partial y},\qquad
+  B_y = -\frac{\partial A_z}{\partial x}.
+  \label{eq:Bfromdivfree}
+\end{equation}
+Ampère's law becomes
+$-\nabla\cdot(\nu\nabla A_z) = J_z + (\text{magnet terms})$, with
+$\nu=1/\mu$. FEMM discretises this with nodal first-order (P1) elements. A
+useful fact for later is that the flux crossing a curve from point
+$\x_1$ to $\x_2$ is a potential difference:
+\begin{equation}
+  \int_{\x_1}^{\x_2} \B\cdot\n\,\dd s \;=\; A_z(\x_2)-A_z(\x_1),
+  \qquad \n = (t_y,\,-t_x),
+  \label{eq:fluxA}
+\end{equation}
+where $\vect t$ is the unit tangent from $\x_1$ to $\x_2$. Because
+$A_z$ is constant along a flux-tangent boundary, FEMM's condition $A_z=0$
+on the outer stator surface means no flux leaves the machine.
+
+\paragraph{Scalar potential (MEC).} Ampère's law is satisfied instead by
+splitting $\Hv$ into a known source field $\Hv_s$ with
+$\nabla\times\Hv_s=J_z\zhat$ and an irrotational remainder:
+\begin{equation}
+  \Hv = \Hv_s - \nabla\psi .
+  \label{eq:reduced}
+\end{equation}
+This is the \emph{reduced scalar potential} formulation. Substituting into
+$\nabla\cdot\B=0$ gives
+\begin{equation}
+  \nabla\cdot\Big(\muo\mu_r\big(-\nabla\psi + \Hv_s + H_c\vect{m}\big)\Big) = 0 .
+  \label{eq:psiPDE}
+\end{equation}
+Magnets and coils therefore play the same role: both are known fields
+($H_c\vect m$ and $\Hv_s$) that drive the potential problem. Where there is
+no current, $\Hv_s$ may be taken as zero.
+
+The two formulations are complementary: $A_z$ satisfies flux
+conservation exactly and Ampère's law weakly, while $\psi$ does the
+reverse. This complementarity is what makes a particular choice of network
+geometry (\cref{sec:dec}) the exact discrete dual of FEMM's discretisation.
+
+%=====================================================================
+\section{The dual network}\label{sec:network}
+%=====================================================================
+
+\subsection{Topology}
+
+Let the FEMM mesh have triangles $T_1,\dots,T_M$. The network has
+\begin{itemize}
+  \item one node per triangle, carrying the potential $\psi_k$;
+  \item one branch per interior edge $e$ shared by triangles $a$ and $b$,
+        carrying the flux $\phi_e$ (positive from $a$ to $b$);
+  \item extra branches for the periodic sector cut and the sliding air gap
+        (\cref{sec:bc,sec:motion}).
+\end{itemize}
+\Cref{fig:network} shows the network actually built from
+\texttt{motor.fem}. Away from the air gap the mesh is coarse and the
+network looks like a set of large polygonal cells. Inside the thin
+air-gap annuli it is very fine, because FEMM refines the mesh where the
+torque is computed. Each black segment joins the circumcentres of two
+triangles that share an edge, so it is perpendicular to that edge. That
+is the geometric fact behind \cref{prop:consistency}.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{fig_network_overview.pdf}
+\caption{The mesh-derived MEC of \texttt{motor.fem}, plotted from the
+network the code builds. (a) The modelled sector coloured by material;
+every triangle is one network node. (b) Close-up near a tooth tip and slot
+opening: FEMM triangles (grey edges, coloured by material) with the
+network drawn on top: nodes at triangle circumcentres, branches across
+shared edges (black), and rotor--stator gap links (red). (c) Further
+close-up across the sliding interface. The two dotted arcs are the rotor
+and stator ring boundaries; the unmeshed strip between them is FEMM's
+periodic air-gap layer, bridged in the MEC by radial gap links. Orange
+branches (rescaled or clamped half paths, \cref{sec:dec}) would appear
+where circumcentres are degenerate; none fall in this window.}
+\label{fig:network}
+\end{figure}
+With the node--branch incidence matrix $\vect{A}\in\{0,\pm1\}^{M\times E}$
+($A_{ae}=+1$, $A_{be}=-1$), Kirchhoff's flux law and the branch law are
+\begin{equation}
+  \vect{A}\,\bm\phi = \vect 0,\qquad
+  \phi_e = \frac{(\psi_a-\psi_b) + F_e}{R_e}
+  \;\;\Longleftrightarrow\;\;
+  \bm\phi = \vect{G}\big(\vect{A}^{\mathsf T}\bm\psi + \vect F\big),
+  \label{eq:kirchhoff}
+\end{equation}
+with $\vect G=\operatorname{diag}(1/R_e)$ and $F_e$ the branch MMF from
+magnets, windings and (in the nonlinear solver) iron linearisation.
+Eliminating $\bm\phi$ gives the weighted graph Laplacian system
+\begin{equation}
+  \big(\vect A\vect G\vect A^{\mathsf T}\big)\,\bm\psi = -\vect A\vect G\vect F,
+  \label{eq:laplacian}
+\end{equation}
+which is symmetric positive semi-definite with a one-dimensional null space
+(constant $\psi$) when the graph is connected. Fixing one potential removes
+it. The first equation of \eqref{eq:kirchhoff} is the exact discrete form
+of $\oint\B\cdot\n\dd s=0$ over every triangle.
+
+\subsection{Branch law from two half paths}\label{sec:halfpaths}
+
+Each triangle $k$ is given a \emph{dual point} $\vect c_k$. For the edge $e$
+between $a$ and $b$, let $\n_a$ be the outward unit normal of $e$ seen from
+$a$, $|e|$ its length, and $h_a$, $h_b$ the perpendicular distances from
+$\vect c_a$, $\vect c_b$ to the line of $e$ (\cref{fig:halfpaths}). Assume
+the normal flux density is uniform over the edge, and the field in each
+cell is uniform along the short path from its dual point to the edge.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[scale=2.1,>=Latex]
+  \coordinate (P) at (0,0); \coordinate (Q) at (0,2);
+  \coordinate (Ra) at (-1.6,0.7); \coordinate (Rb) at (1.4,1.3);
+  \draw[thick] (P)--(Q)--(Ra)--cycle; \draw[thick] (P)--(Rb)--(Q);
+  \node[left] at (-1.1,1.55) {$T_a$}; \node[right] at (0.95,1.75) {$T_b$};
+  % circumcentres on the perpendicular bisector y=1
+  \coordinate (ca) at (-0.62,1); \coordinate (cb) at (0.58,1);
+  \fill (ca) circle (0.035); \fill (cb) circle (0.035);
+  \node[above left] at (ca) {$\vect c_a$}; \node[above right] at (cb) {$\vect c_b$};
+  \draw[dashed] (-1.1,1)--(1.1,1);
+  \draw[<->] ($(ca)+(0,-0.12)$)--node[below]{$h_a$} ($(0,1)+(0,-0.12)$);
+  \draw[<->] ($(0,1)+(0,-0.12)$)--node[below]{$h_b$} ($(cb)+(0,-0.12)$);
+  \draw[->,very thick,blue] (0,1.45)--node[above]{$\n_a$}(0.45,1.45);
+  \node[right] at (0.02,0.25) {$e$};
+  \node at (0,2.15) {$\x_2$}; \node at (0,-0.15) {$\x_1$};
+\end{tikzpicture}
+\caption{Two triangles sharing edge $e$. With circumcentric dual points
+$\vect c_a,\vect c_b$ both lie on the perpendicular bisector of $e$, so the
+line joining them is parallel to $\n_a$, and $h_a=\tfrac12|e|\cot\theta_a$,
+$h_b=\tfrac12|e|\cot\theta_b$, where $\theta_a,\theta_b$ are the angles
+opposite $e$.}
+\label{fig:halfpaths}
+\end{figure}
+
+Let $\psi_e$ be the potential on the edge. In cell $a$, along $\n_a$,
+\eqref{eq:constitutive} and \eqref{eq:reduced} give
+\[
+  \B\cdot\n_a = \muo\mu_a\Big(\frac{\psi_a-\psi_e}{h_a} + H_{c,a}\,\vect m_a\cdot\n_a\Big),
+\]
+and in cell $b$, moving from the edge inwards along $-\n_b$,
+\[
+  \B\cdot(-\n_b) = \muo\mu_b\Big(\frac{\psi_e-\psi_b}{h_b} - H_{c,b}\,\vect m_b\cdot\n_b\Big).
+\]
+For an interior edge $\n_b=-\n_a$, and both expressions equal the flux
+density through the edge, $\phi_e/(|e|L)$. Eliminating $\psi_e$:
+\begin{equation}
+  \boxed{\;
+  R_e = \frac{1}{\muo |e| L}\left(\frac{h_a}{\mu_a}+\frac{h_b}{\mu_b}\right),
+  \qquad
+  F_e = H_{c,a}\,h_a\,(\vect m_a\cdot\n_a) - H_{c,b}\,h_b\,(\vect m_b\cdot\n_b).\;}
+  \label{eq:branch}
+\end{equation}
+This is two reluctances in series, each with its own magnet MMF. The two
+cells are \emph{not} assumed to share the path equally. That matters at
+iron/air interfaces, where an equal split of a harmonic-mean permeability
+puts an error on every interface branch.
+
+\begin{remark}[Own-frame form]
+In \eqref{eq:branch}, $\vect m_a\cdot\n_a$ and $\vect m_b\cdot\n_b$ involve
+only quantities belonging to one cell each. If a cell is rotated rigidly,
+its magnetisation and its edge normals rotate together and the dot product
+is unchanged. This invariance is used for rotor motion in \cref{sec:motion}.
+\end{remark}
+
+\subsection{Choice of dual point: consistency}\label{sec:dec}
+
+The network approximates \eqref{eq:psiPDE} only if it reproduces uniform
+fields exactly. Take a homogeneous region and a uniform field, i.e.\ a
+linear potential $\psi(\x)=-\Hv_0\cdot\x$.
+
+\begin{proposition}[Circumcentric consistency]\label{prop:consistency}
+With $\vect c_k$ the circumcentre of $T_k$ and $h_a+h_b>0$, the branch law
+\eqref{eq:branch} gives the exact edge flux $\phi_e=\muo\mu\,|e|L\,\Hv_0\cdot\n_a$
+for every linear potential.
+\end{proposition}
+\begin{proof}
+The circumcentre of a triangle is equidistant from the two endpoints of each
+of its edges, so $\vect c_a$ and $\vect c_b$ both lie on the perpendicular
+bisector of $e$. Hence $\vect c_b-\vect c_a=(h_a+h_b)\,\n_a$, with signed
+distances. Then
+$\psi_a-\psi_b=\Hv_0\cdot(\vect c_b-\vect c_a)=(h_a+h_b)\,\Hv_0\cdot\n_a$,
+and \eqref{eq:branch} with $\mu_a=\mu_b=\mu$, $F_e=0$ gives the stated flux.
+\end{proof}
+
+For the centroid $\vect g_k$ the same argument fails:
+$\vect g_b-\vect g_a=(h_a^g+h_b^g)\n_a+s\,\vect t$ has a tangential offset
+$s$. The two-point flux then misses the term $s\,\Hv_0\cdot\vect t$, an
+$O(1)$ error that does not shrink under mesh refinement unless $s\to0$. This
+is the known inconsistency of two-point flux schemes on non-orthogonal
+meshes. On the FEMM mesh (19\% obtuse triangles, minimum angle
+\SI{1.4}{\degree}) it is the main source of error of a centroid network
+(\cref{tab:results}).
+
+\paragraph{Duality with FEMM's P1 formulation.}
+For P1 elements on triangle $T$ the stiffness entry coupling the end nodes
+of edge $e$ is $-\tfrac12\nu_T\cot\theta_T$, the well-known cotangent
+formula. Summed over the two triangles sharing $e$, the A-network
+conductance between the end nodes is
+$c_e = \tfrac{L}{2}\left(\nu_a\cot\theta_a+\nu_b\cot\theta_b\right)$.
+With circumcentric dual points, $h_k=\tfrac12|e|\cot\theta_k$, so in a
+homogeneous region the scalar network permeance is
+\begin{equation}
+  P_e = \frac{1}{R_e} = \frac{2\mu L}{\cot\theta_a+\cot\theta_b},
+  \qquad\text{hence}\qquad P_e\,c_e = L^2 .
+  \label{eq:dual}
+\end{equation}
+Both networks therefore use the same discrete Hodge star (in the language
+of discrete exterior calculus): the A-network sits on mesh vertices, and the
+$\psi$-network on circumcentres. They are complementary discretisations of
+the same problem, bracketing the magnetic energy from opposite sides, and
+both converge to it.
+
+\paragraph{Degenerate and non-Delaunay edges.}
+Signed circumcentric distances can be very small (two near-right triangles
+whose circumcentres nearly coincide) or negative (an obtuse triangle whose
+circumcentre lies beyond the edge; or a non-Delaunay edge with
+$\cot\theta_a+\cot\theta_b<0$). The implementation fixes the half-path
+lengths once, from geometry alone:
+\begin{enumerate}[label=(\alph*)]
+  \item $h_a^c>0$ and $h_b^c>0$: exact circumcentric halves;
+  \item one half negative, both cells of linear material, and the signed
+        reluctance positive: exact signed halves;
+  \item otherwise: centroid proportions rescaled to the circumcentric total
+        $h_a^c+h_b^c$, which is exact in a homogeneous region;
+  \item total below $10^{-3}$ of the centroid total: clamped there. This
+        almost merges the two cells, which is what coincident circumcentres
+        imply.
+\end{enumerate}
+The choice must not depend on permeability. A rule that switched schemes
+as $\mu$ changed made the nonlinear iteration map discontinuous and stopped
+it converging (\cref{sec:nonlinear}).
+
+%=====================================================================
+\section{Permanent-magnet sources}\label{sec:pm}
+%=====================================================================
+
+The branch MMF in \eqref{eq:branch} is the Thévenin form of a magnet. It
+uses the same half-path lengths $h_a,h_b$ as the reluctance, so the magnet
+is the source $H_c h$ in series with its own internal reluctance
+$h/(\muo\mu_r|e|L)$. Applied to a uniformly magnetised magnet with
+circumcentric halves, \cref{prop:consistency} extends directly: the
+network reproduces $\B=\muo\mu_r(\Hv+H_c\vect m)$ exactly for uniform $\Hv$.
+
+FEMM's magnetisation expression \texttt{"theta"} is evaluated per element,
+with $\theta$ the polar angle of the element centroid. It therefore
+describes radial magnetisation, and \texttt{"theta + 180"} inward radial
+magnetisation. Using one angle per magnet block instead would model
+parallel magnetisation, a different magnet.
+
+%=====================================================================
+\section{Boundary conditions}\label{sec:bc}
+%=====================================================================
+
+\paragraph{Outer boundary.} FEMM imposes $A_z=0$ on the outer stator
+surface, i.e.\ $\B\cdot\n=0$ there. In the scalar network this is a natural
+(Neumann) condition: boundary edges simply have no branch. No equation is
+needed.
+
+\paragraph{Periodic sector cut.} The model spans $[0,\pi]$ of a machine made
+of two identical halves (FEMM boundary type 4, periodic). Field periodicity
+$\B(R_\pi\x)=R_\pi\B(\x)$, with $R_\pi$ the rotation by $\pi$, means
+\[
+  \psi(R_\pi\x) = \psi(\x) + C,\qquad
+  C = \int_{\x}^{R_\pi\x}\big(\Hv_s - \Hv\big)\cdot\dd\vect l .
+\]
+Edges on the cut at angle $0$ are paired by radius with edges at angle
+$\pi$, and a branch is added for each pair using \eqref{eq:branch}. Each
+cell keeps its own frame, so $\n_a$ and $\n_b$ are the outward normals of
+the two boundary edges in their own positions. The network imposes $C=0$
+implicitly (no potential jump across the link). This is correct exactly
+when the source field has the right circulation on loops that go once
+around the sector, which is the subject of \cref{sec:images}.
+
+%=====================================================================
+\section{Rotor motion and the sliding interface}\label{sec:motion}
+%=====================================================================
+
+\subsection{Rigid rotation}
+
+FEMM meshes the rotor and stator separately. The two meshes end on
+concentric rings ($r=\SI{56.967}{mm}$ and $\SI{57.233}{mm}$, 2250 edges
+each), coupled by FEMM's periodic air-gap element. For a rotor angle
+$\varphi$:
+\begin{itemize}
+  \item every rotor-side cell rotates rigidly by $\varphi$, and is
+        \emph{never} wrapped back into the sector;
+  \item all rotor branches, including the rotor's periodic links, keep their
+        zero-angle reluctance and magnet MMF. By the own-frame remark of
+        \cref{sec:halfpaths}, these are invariant under rigid rotation;
+  \item only the rotor/stator links across the gap are rebuilt.
+\end{itemize}
+The previous implementation wrapped rotor cells whose angle passed $\pi$
+back by $-\pi$. That changed which frame each cell lives in, but left
+branch flags unchanged, so the magnet sources, winding sources and
+flux-density reconstruction were wrong along a seam for every
+$\varphi\neq0$.
+
+\subsection{Gap links}
+
+Rotor ring edge $k$, at angle $\vartheta_k$ in the rotor frame, lies at
+global angle $\vartheta_k+\varphi$. Its image in the modelled sector is at
+$t_k=\vartheta_k+\varphi-n_k\pi$, with $n_k=\lfloor(\vartheta_k+\varphi)/\pi\rfloor$.
+It is linked to the two stator ring cells $j,j{+}1$ whose angles bracket
+$t_k$, with weights $w_{1,2}$ from linear interpolation in angle. Each link
+is a radial flux tube:
+\begin{equation}
+  R = \frac{h_{r}/\mu_r + g + h_{s}/\mu_s}{\muo\,w\,\bar\ell\,L},
+\end{equation}
+where $h_r,h_s$ are the half paths in the two ring cells, $g$ the radial
+gap between the rings, and $\bar\ell$ the mean ring-edge length. Each link
+also stores $\sigma\in\mathbb Z$, the number of sector rotations that bring
+its stator cell next to its rotor cell. This is $n_k$, plus one if the
+bracketing stator cell was taken from the periodic extension. The winding
+source (\cref{sec:winding}) needs $\sigma$; the reluctance does not.
+
+\begin{proposition}[Exact sector symmetry]
+For $\varphi=\pi$ the network is identical to the one at $\varphi=0$, up to
+the values of $\sigma$, and the solution is the same.
+\end{proposition}
+\begin{proof}
+At $\varphi=\pi$, $t_k=\vartheta_k$, so every rotor ring cell links to the
+same stator cells as at $\varphi=0$, with the same weights. Rotor branches
+are unchanged by construction. The magnet MMF is invariant. Winding sources
+use image filaments repeated every $\pi$ (\cref{sec:images}), so they are
+invariant too.
+\end{proof}
+
+In the corrected code the \SI{180}{\degree} and \SI{0}{\degree} solutions
+agree to \SI{1e-10}{T}, which checks the whole periodic bookkeeping. At
+angles that are multiples of the ring pitch ($\pi/2250$, i.e.\
+\SI{0.08}{\degree}) all weights are 0 or 1. Between those angles the
+interpolation is linear in permeance. FEMM's air-gap element instead
+solves Laplace's equation in the annulus with a Fourier series, so the
+links are a local, radial-only approximation of it. \Cref{fig:gaplinks}(a,b)
+shows the links at an aligned angle and at half a ring pitch.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{fig_network_gap.pdf}
+\caption{(a) At $\varphi=0$ each rotor ring cell (left of the gap) is
+linked to the one stator ring cell (right) at the same angle. (b) At
+$\varphi=\SI{0.04}{\degree}$, half a ring pitch, each rotor cell is linked
+to two stator cells with weights $w_1=w_2=\tfrac12$. Line width is
+proportional to link permeance area. (c) The no-load solution as flux
+density per branch, $|\phi_e|/(|e|L)$, in the region of
+\cref{fig:network}(b). The tooth tip and the air gap above the magnet
+edge carry the highest flux density. This is the kind of path-by-path
+information a network model gives directly.}
+\label{fig:gaplinks}
+\end{figure}
+
+%=====================================================================
+\section{Winding sources}\label{sec:winding}
+%=====================================================================
+
+\subsection{Line-current source field}
+
+A line current $I$ at $\vect p$ has, in free space, the field
+\begin{equation}
+  \Hv_s(\x) = \frac{I}{2\pi}\,\frac{\zhat\times(\x-\vect p)}{|\x-\vect p|^2}
+  = \frac{I}{2\pi}\nabla\vartheta_{\vect p}(\x),
+\end{equation}
+where $\vartheta_{\vect p}$ is the polar angle about $\vect p$, which is
+multi-valued. Along a straight segment from $\x_a$ to $\x_b$ that does not
+pass through $\vect p$,
+\begin{equation}
+  F_e = \int_{\x_a}^{\x_b}\Hv_s\cdot\dd\vect l
+      = \frac{I}{2\pi}\,\Delta\vartheta_e,\qquad
+  \Delta\vartheta_e = \operatorname{atan2}\!\big((\x_a-\vect p)\times(\x_b-\vect p),\;
+      (\x_a-\vect p)\cdot(\x_b-\vect p)\big)\in(-\pi,\pi].
+  \label{eq:dtheta}
+\end{equation}
+This is added to every branch, with $\x_a$, $\x_b$ the positions of the two
+cells. For a link with shift $\sigma$, $\x_b$ is first rotated by
+$\sigma\pi$ so the two end points are neighbours.
+
+\begin{lemma}[Contractible loops]\label{lem:contractible}
+For any closed loop of branches that can be shrunk to a point inside the
+modelled sector, $\sum_e F_e = I\cdot w$, where $w\in\{0,\pm1\}$ is the
+winding number of the polygon of cell positions about $\vect p$.
+\end{lemma}
+\begin{proof}
+The subtended angles of the segments of a closed polygon add up to $2\pi w$.
+\end{proof}
+
+So the source field has the curl Ampère's law requires: the network sees
+current $I$ exactly where the polygon of dual points encloses the
+filament.
+
+\paragraph{Spreading the current.} FEMM spreads each coil side's current
+$I\,N$ uniformly over its region. The code represents each region by 16
+area-weighted sub-filaments. Outside the slot, the difference between the
+filament and distributed fields has zero curl and zero circulation around
+the slot, so it is a gradient and is absorbed exactly by $\psi$. Only the
+field inside the slot (slot leakage) depends on the distribution.
+
+\subsection{Loops around the sector and image filaments}\label{sec:images}
+
+A loop that goes once around the sector (from angle $0$ to $\pi$ inside the
+model, then back through a periodic link) cannot be shrunk to a point. In
+the full machine it corresponds to half of a full circle. Ampère's law
+requires its source circulation to equal the net current it encloses in
+one sector. Here each phase has its go and return sides in the sector, so
+that is zero.
+
+\begin{proposition}[Image copies restore Ampère's law]\label{prop:images}
+Let each filament at $\vect p$ be accompanied by its image at
+$R_\pi\vect p$ carrying the same current, as periodic symmetry (type 4)
+requires. Then the source circulation around any loop that goes once around
+the sector equals the net current enclosed in one sector.
+\end{proposition}
+\begin{proof}
+Let the loop run from $\vect s$ at angle $0$ to $\vect t$ at angle $\pi$
+inside the sector, then back through the periodic link, which is evaluated
+between $\vect s$ and $R_\pi\vect t$. For the filament, the angle swept is
+$\Delta_{\vect p}(\vect s\to\vect t) + \Delta_{\vect p}(R_\pi\vect t\to\vect s)$.
+For its image, by rotating everything by $\pi$, it is
+$\Delta_{\vect p}(R_\pi\vect s\to R_\pi\vect t)+\Delta_{\vect p}(\vect t\to R_\pi\vect s)$.
+Together the four pieces form the closed full-circle loop
+$\vect s\to\vect t\to R_\pi\vect s\to R_\pi\vect t\to\vect s$ about the
+origin, whose total angle is $2\pi$ if $\vect p$ is inside it and $0$ if
+not. Summing over the filaments of the sector gives the enclosed sector
+current.
+\end{proof}
+
+Without the images, the angles swept by a half loop depend on where each
+filament sits, and they do not cancel between the go and return sides. For
+the label positions in \texttt{motor.fem} with $I_a,I_b,I_c=5,-2.5,-2.5$\,A
+this gives about $0.48$ ampere-turns in the gap and $-0.38$ in the stator
+yoke, instead of zero, i.e.\ roughly 10\% of the slot ampere-turns. With
+images the check in \texttt{mec\_check\_ampere.m} returns about
+$10^{-14}$ ampere-turns.
+
+%=====================================================================
+\section{Nonlinear iron}\label{sec:nonlinear}
+%=====================================================================
+
+\subsection{Why the secant fixed point stalls}
+
+The simplest scheme solves \eqref{eq:laplacian}, updates each iron cell's
+secant permeability $\mu_s(B)=B/(\muo H(B))$ and repeats. For a cell in
+which the field is set by its surroundings (fixed $H$), one update is
+$\mu\mapsto\mu_s(\muo\mu H)$. Its derivative at the solution is
+\begin{equation}
+  \frac{\dd\mu_{k+1}}{\dd\mu_k} = 1-\frac{\mu_s}{\mu_d},\qquad
+  \mu_d = \frac{1}{\muo}\frac{\dd B}{\dd H}.
+\end{equation}
+In saturation $\mu_d\ll\mu_s$, so the update gain is strongly negative and
+the iteration oscillates. Relaxation by $\alpha$ gives the gain
+$1-\alpha\mu_s/\mu_d$, which needs $\alpha<2\mu_d/\mu_s$. In the saturated
+tooth tips of this machine ($B\approx\SIrange{1.6}{2.5}{T}$,
+$\mu_s/\mu_d\sim10$--$20$) that means $\alpha\lesssim0.1$--$0.2$, and the
+iteration crawls or stalls.
+
+\subsection{Newton-type linearisation}
+
+Around the current state $\bar\B$ of each iron cell, with direction
+$\e=\bar\B/|\bar\B|$, the $B$--$H$ curve is replaced by its tangent:
+\begin{equation}
+  \B = \muo\mu_d\big(\Hv + H_{c,\mathrm{eq}}\,\e\big),\qquad
+  H_{c,\mathrm{eq}} = \frac{|\bar\B|}{\muo\mu_d} - H\big(|\bar\B|\big),
+  \label{eq:newton}
+\end{equation}
+with $\mu_d$ evaluated at $|\bar\B|$. This has exactly the form of a magnet
+\eqref{eq:constitutive}, so it enters the network through \eqref{eq:branch}
+with no new machinery. At a fixed point ($\B=\bar\B$) it gives
+$|\Hv|=H(|\bar\B|)$, i.e.\ the $B$--$H$ law holds exactly in every cell.
+
+Along $\e$ this is Newton's method for the scalar law. Across $\e$ the
+exact Jacobian would use $\mu_s$, so the scheme is a quasi-Newton method
+with a scalar (isotropic) tangent. The B update is damped adaptively: the
+step is halved if the change grows and lengthened if it shrinks. On
+\texttt{motor.fem} it converges in 20--35 iterations. Warm-starting each
+sweep point from the previous one reduces this further. Beyond the last
+tabulated point the curve is extended with slope $\muo$ (full saturation),
+rather than held at its last value.
+
+\subsection{Continuity}
+
+Both schemes assume the map from permeability to field is smooth. The
+geometric rule of \cref{sec:dec} keeps it so. An earlier rule that chose
+between circumcentric and centroid paths by comparing $\mu$-dependent
+reluctances made the map jump, and neither scheme converged. With the
+geometric rule, even the secant scheme converges here.
+
+%=====================================================================
+\section{Post-processing}\label{sec:post}
+%=====================================================================
+
+\subsection{Flux density per cell}
+
+For triangle $T$ with edges $i=1,2,3$, outward normals $\n_i$, lengths
+$|e_i|$ and outward fluxes per unit depth $\Phi_i$ (sums of the branch
+fluxes through that edge; boundary edges carry zero), the cell flux density
+solves
+\begin{equation}
+  \min_{\B}\;\sum_{i=1}^3\big(|e_i|\,\n_i\cdot\B-\Phi_i\big)^2 .
+\end{equation}
+\begin{proposition}
+If $\sum_i\Phi_i=0$, the minimum is zero and $\B$ is the unique constant
+field with exactly these edge fluxes: the lowest-order Raviart--Thomas
+(face-element) field, equal to the curl of the P1 interpolant of $A_z$
+built from the same fluxes.
+\end{proposition}
+\begin{proof}
+The edges form a closed polygon, so $\sum_i|e_i|\n_i=\vect 0$, and the three
+equations $|e_i|\n_i\cdot\B=\Phi_i$ have rank two. They are consistent
+exactly when $\sum_i\Phi_i=0$, which Kirchhoff's law guarantees.
+\end{proof}
+Several gap links landing on one ring edge are summed onto that edge, so the
+balance holds for ring cells as well. Rotor cells are evaluated in their own
+frame and rotated by $\varphi$.
+
+\subsection{Vector potential and flux linkage}
+
+By \eqref{eq:fluxA}, for each edge $\x_1\to\x_2$ of a stator cell,
+\begin{equation}
+  A_z(\x_2)-A_z(\x_1) = \frac{\Phi_e}{L}\cdot\operatorname{sgn},
+  \label{eq:streamfn}
+\end{equation}
+where the sign accounts for the orientation of the triangle.
+\begin{proposition}
+The increments \eqref{eq:streamfn} are path-independent on the stator
+region, so they define a single-valued nodal $A_z$.
+\end{proposition}
+\begin{proof}
+Around one triangle the increments add up to its net outward flux, which
+is zero by Kirchhoff's law. The stator part of the sector (a half annulus)
+is simply connected, so every closed path is a sum of triangle boundaries.
+\end{proof}
+Setting $A_z=0$ at the outer boundary, as FEMM does, the circuit flux
+linkage follows FEMM's definition for a coil region $\Omega_q$ with $N_q$
+signed turns and uniform current density:
+\begin{equation}
+  \lambda = \sum_q N_q\,\frac{L}{|\Omega_q|}\int_{\Omega_q}A_z\dd S ,
+\end{equation}
+evaluated with the P1 mean of $A_z$ over each triangle. This is the
+linkage of one sector; for the full machine, multiply by the number of
+sectors whose coils are in series.
+
+\subsection{Torque}
+
+In air, the Maxwell stress tensor gives the torque on everything inside a
+circle of radius $r$:
+\begin{equation}
+  T = \frac{L r^2}{\muo}\int_0^{2\pi}B_rB_t\dd\theta .
+\end{equation}
+For an exact field this is independent of $r$ within the air gap. Averaging
+over an annulus $r_i<r<r_o$ (Arkkio's method) reduces the sensitivity to
+discretisation noise:
+\begin{equation}
+  T = \frac{L}{\muo(r_o-r_i)}\int_{\text{annulus}} r\,B_rB_t\dd S
+    \;\approx\; \frac{N_{\mathrm{sec}}L}{\muo(r_o-r_i)}\sum_{k} r_k B_{r,k}B_{t,k}\,|T_k| ,
+\end{equation}
+summing over the triangles of the stator-side air-gap annulus in one
+sector, with $N_{\mathrm{sec}}=2$ sectors.
+
+\paragraph{Check by virtual work.} For a linear network with sources, the
+co-energy is $W'=\tfrac12\sum_eF_e\phi_e$, and $T=\partial W'/\partial\varphi$
+at constant sources. With linear iron, the Maxwell-stress torque and the
+finite-difference derivative of $W'$ agree to about \SI{0.2}{N.m} over the
+angles tested, so the torque is consistent with the network's energy.
+
+%=====================================================================
+\section{Alignment of the \texorpdfstring{$dq$}{dq} frame}\label{sec:dq}
+%=====================================================================
+
+The inverse Park transform
+\begin{equation}
+  i_a = i_d\cos\theta_e-i_q\sin\theta_e,\quad
+  i_{b,c} = i_d\cos(\theta_e\mp\tfrac{2\pi}{3})-i_q\sin(\theta_e\mp\tfrac{2\pi}{3}),\quad
+  \theta_e = p\,\theta_m+\theta_0
+\end{equation}
+assumes that phase A's magnetic axis is at electrical angle $0$, and that
+the rotor $d$-axis (north pole) is at $\theta_e$.
+
+\paragraph{Phase axis.} For conductors of signed turns $N_s$ at angles
+$\alpha_s$, the conductor density is $c(\theta)=\sum_sN_s\delta(\theta-\alpha_s)$,
+and the radial MMF is $\mathcal F(\theta)=-\int c\dd\theta$. The $p$-th
+Fourier coefficient is $\mathcal F_p=\mathrm j\,C_p/p$, with
+$C_p\propto\sum_sN_se^{-\mathrm jp\alpha_s}$, so the axis of the
+fundamental lies at
+\begin{equation}
+  \theta_{\mathrm{axis}} = -\arg\Big(\mathrm j\sum_s N_s\,e^{-\mathrm jp\alpha_s}\Big).
+\end{equation}
+
+\paragraph{Rotor axis.} Similarly, the radial magnetisation fundamental
+gives $\theta_d=-\arg\big(\sum_k|T_k|H_{c,k}(\vect m_k\cdot\hat{\vect r})\,e^{-\mathrm jp\theta_k}\big)$.
+
+\paragraph{Offset.} The required offset is $\theta_0=\theta_d-\theta_A$.
+For \texttt{motor.fem} the phase axes are at $120^\circ$, $240^\circ$ and
+$0^\circ$ (positive sequence), and the rotor $d$-axis at $90^\circ$
+electrical, so $\theta_0=-30^\circ$. With $\theta_0=0$ the nominal
+operating point ``$i_q=\SI{5}{A}$'' is really
+$i_d=\SI{-2.5}{A}$, $i_q=\SI{4.33}{A}$. The corrected model confirms the
+alignment: the current-driven torque peaks at a current angle of exactly
+$90^\circ$ from the $d$-axis, and is symmetric about it.
+
+%=====================================================================
+\section{Results against the FEMM solution}\label{sec:results}
+%=====================================================================
+
+The supplied \texttt{motor.ans} is a no-load solution at rotor angle $0$.
+FEMM's flux density is computed per triangle from its nodal $A_z$ by
+\eqref{eq:Bfromdivfree}, so both fields live on exactly the same cells.
+
+\begin{table}[ht]
+\centering
+\caption{MEC against \texttt{motor.ans} (no load, $\varphi=0$). ``Original'' is
+the supplied code with only the block-label parsing fixed so that it runs.}
+\label{tab:results}
+\small
+\begin{tabular}{lccc}
+\toprule
+ & Original & Centroid halves & Circumcentric (corrected)\\
+\midrule
+Vector-$\B$ rel.\ RMS error & 14.0\% & 11.0\% & 4.0\% \\
+Stator $A_z$ rel.\ RMS error & --- & --- & 0.55\% \\
+Phase-A flux linkage error & --- & --- & 0.4\% \\
+Torque (FEMM: 0.275\,N\,m) & 3.88\,N\,m & 7.90\,N\,m & 0.199\,N\,m \\
+Nonlinear solve & no & yes & yes (22 it.)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{Per-material vector-$\B$ error of the corrected model.}
+\begin{tabular}{lc@{\qquad}lc}
+\toprule
+Magnet & 0.5\% & Stator iron & 1.8\%\\
+Air gap & 2.5\% & Coil regions & 3.0--9.3\%\\
+Rotor iron & 7.1\% & Slot-opening air & 12.4\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Structural checks, all satisfied by the corrected code:
+\begin{itemize}
+  \item rotation by one sector ($\pi$) reproduces $\varphi=0$ to \SI{1e-10}{T};
+  \item winding-source circulation on loops around the sector is about
+        $10^{-14}$ ampere-turns (zero required);
+  \item Maxwell-stress torque matches the co-energy derivative;
+  \item torque peaks on the $q$-axis with the computed $\theta_0$.
+\end{itemize}
+
+%=====================================================================
+\section{Limitations and open points}\label{sec:limits}
+%=====================================================================
+
+\begin{itemize}
+  \item \textbf{Cogging amplitude.} At no load the MEC predicts a cogging
+  torque with the expected \SI{6}{\degree} period and a zero at the
+  symmetric $\varphi=0$, rising about \SI{30}{N.m} per degree (per metre of
+  stack) from there. Maxwell-stress and virtual-work torques agree, so this
+  is genuinely what the network predicts, but FEMM has not been run at
+  those angles. The FEMM sweep script provided is the decisive check.
+  \item \textbf{Air-gap element.} The radial links do not reproduce the
+  tangential flux inside FEMM's \SI{0.27}{mm} periodic air-gap layer.
+  Adding tangential air strips improved the stator $A_z$ error but
+  worsened the local gap field, and barely changed cogging, so they are
+  optional.
+  \item \textbf{Interpolation between ring stations.} Angles that are not
+  multiples of the ring pitch use linear permeance interpolation, which
+  adds small kinks to quantities such as co-energy.
+  \item \textbf{Non-Delaunay edges.} The 0.13\% of edges with negative
+  cotangent sums are clamped, a small local loss of consistency. A local
+  Delaunay flip of the dual, or a mimetic multi-point flux scheme, would
+  remove it.
+  \item \textbf{Isotropic tangent.} The Newton step uses one scalar
+  differential permeability per cell. It converges well here, but a
+  tensor tangent would give quadratic convergence.
+  \item \textbf{Stack depth.} The FEMM files declare \SI{1}{m}; real results
+  need the real depth in both models.
+\end{itemize}
+
+\appendix
+%=====================================================================
+\section{Algorithm summary}
+%=====================================================================
+\begin{enumerate}
+  \item \emph{Extraction} (once): parse materials, circuits and block labels; read
+  the mesh; compute per-edge normals, lengths and circumcentric and centroid
+  half paths; build ordinary, periodic and (zero-angle) gap branches; build
+  coil regions and sub-filaments; record stator edge data for $A_z$.
+  \item \emph{Operating point} (per angle and current): rotate rotor cells
+  rigidly; rebuild gap links with their shifts $\sigma$; compute phase
+  currents (with $\theta_0$); compute winding MMF with image filaments.
+  \item \emph{Solve}: initial secant solve or warm start; repeat
+  the linearisation \eqref{eq:newton}, solve the Laplacian \eqref{eq:laplacian},
+  reconstruct $\B$ and damp the update, until the relative change in $\B$
+  is below tolerance.
+  \item \emph{Post-process}: $\B$ per cell, stator $A_z$, flux linkage,
+  Arkkio torque, binned air-gap $B_r,B_t$.
+\end{enumerate}
+
+\section{Notation}
+\begin{tabular}{ll}
+$\psi$ & magnetic scalar potential (A) \\
+$A_z$ & magnetic vector potential (Wb/m) \\
+$\phi_e,\;\Phi_e$ & branch flux (Wb), flux per unit depth (Wb/m) \\
+$R_e,\;P_e$ & branch reluctance (H$^{-1}$), permeance (H) \\
+$F_e$ & branch MMF (A) \\
+$h_a,h_b$ & half-path lengths from dual points to an edge \\
+$\n_a,\n_b$ & outward edge normals of cells $a$ and $b$ in their own frames \\
+$\mu_s,\mu_d$ & relative secant and differential permeability \\
+$H_c,\vect m$ & coercivity and magnetisation direction \\
+$\varphi,\theta_m,\theta_e$ & rotor angle, mechanical and electrical angle \\
+$\sigma$ & number of sector rotations attached to a link \\
+$L$ & stack length (here \SI{1}{m}) \\
+\end{tabular}
+
+\end{document}

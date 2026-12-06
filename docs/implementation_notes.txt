@@ -1,0 +1,156 @@
+Repository layout: library in matlab/, example model and scripts in examples/motor/,
+theory in docs/. See README.md at the repository root.
+
+THREE-PHASE / ROTOR-POSITION MEC (corrected version)
+===================================================
+
+Project files
+-------------
+extract_mesh_mec.m              FEMM .FEM/.ANS parser and base dual network
+solve_mesh_mec.m                nonlinear network solver, torque, stator Az, flux linkage
+prepare_mec_operating_point.m   rotor angle + winding current sources
+run_mec_angle_sweep.m           current-controlled angle sweep and CSV export
+compare_mec_femm.m              no-load comparison with motor.ans (B, Az, flux linkage, torque)
+compare_mec_femm_sweep.m        MEC vs FEMM torque-angle and flux-linkage comparison
+compare_mec_femm_gapB.m         loaded air-gap Br/Bt waveform comparison
+test_three_phase_mec.m          baseline, consistency checks, loaded point, dq sweep
+femm_reference_sweep.lua        FEMM 4.2 reference sweep (reads femm_operating_point.lua)
+mec_branch_reluctance.m         series half-path reluctance and PM MMF (shared)
+mec_build_sliding_links.m       rotor/stator links across the periodic air gap (shared)
+mec_winding_mmf.m               winding MMF with periodic image filaments (shared)
+mec_dq_theta0.m                 dq-frame alignment (theta0) from winding and magnets
+mec_check_ampere.m              Ampere's-law check on a loop around the sector
+write_femm_operating_point.m    writes the MEC operating point for the Lua script
+plot_mec_network.m              plots the MEC circuit (nodes, branches, links, branch flux)
+demo_plot_mec_network.m         four example network plots for motor.fem
+
+
+1. WHAT WAS CHANGED AND WHY
+---------------------------
+(a) Block-label parsing. The extractor looked for a line that is exactly
+    "[NumBlockLabels]"; the file has "[NumBlockLabels] = 40", so no labels
+    were read and extraction stopped. Fixed with a prefix match.
+
+(b) Rotor rotation (most serious). Rotor cells whose angle passed 180 deg
+    were wrapped back by -180 deg, but branches kept their old periodic
+    flags. Magnet sources, winding sources and the B reconstruction were
+    wrong along the old and new seams for every angle except 0. Torque
+    jumped from 3.9 to 35.5 to -29.5 N.m between 0, 1 and 5 deg.
+    Now: the rotor rotates rigidly and is never wrapped. Each branch's
+    geometry and magnet source use its cells' own frames, so they are
+    unchanged by rotation. Only the sliding links are rebuilt, and each
+    link records how many sector rotations bring its stator cell next to
+    its rotor cell (shiftB).
+    Check: rotating by 180 deg reproduces 0 deg to 1e-10 T (exact symmetry).
+
+(c) Winding sources and Ampere's law. One filament per coil side, without
+    copies for the other half of the machine, gave about 0.4-0.5 A-turn
+    per 5 A on loops once around the sector (true value 0). Now each coil
+    side is 16 area-weighted sub-filaments with periodic image copies.
+    Check: the circulation is 1e-14 A-turn (mec_check_ampere).
+
+(d) Magnetisation. FEMM evaluates "theta" per element (radial magnets);
+    the old parser used the block-label angle (parallel magnets). Fixed.
+
+(e) Branch geometry. Centroid-to-centroid paths with equal halves do not
+    converge to the true field on FEMM's mesh (19% obtuse triangles,
+    minimum angle 1.4 deg). Now each branch is two half paths in series,
+    R = (hA/muA + hB/muB + gap)/(mu0*|e|*depth), from circumcentres:
+    h = |e|*cot(opposite angle)/2. This is the discrete-exterior-calculus
+    dual of FEMM's own P1 Az formulation. Degenerate or non-Delaunay
+    edges are handled without switching schemes (see
+    mec_branch_reluctance.m). opts.dualPoint='centroid' keeps the old idea
+    but with correct unequal halves.
+
+(f) Cell B. B is fitted from the three outward edge fluxes of each
+    triangle. Sliding-link fluxes are summed onto their ring edge, and
+    boundary edges carry zero flux. Since the fluxes balance, this gives
+    the exact lowest-order face-element B (equal to curl of the P1 Az).
+
+(g) Nonlinear iron. The secant-permeability fixed point stalled in the
+    saturated tooth tips (update gain 1 - mu_secant/mu_diff). Default is
+    now a Newton-type linearisation: differential permeability plus an
+    equivalent remanence along B, adaptive damping, warm start between
+    sweep points. Typically 20-35 iterations. B-H curves are extended
+    with slope mu0 past the last point. opts.nonlinearMethod='picard'
+    keeps the secant scheme; with the geometry fixes of (e) it also
+    converges on motor.fem (23 iterations).
+
+(h) Torque. Arkkio's area-weighted Maxwell stress over the stator-side
+    Airgap annulus, T = rep*L/(mu0*(ro-ri))*sum(r*Br*Bt*dS).
+    Check: equals the co-energy derivative dW'/dtheta to about 0.2 N.m
+    (linear iron).
+
+(i) dq frame. The inverse Park transform assumes phase A's axis at
+    theta_e=0, but for motor.fem phase A's axis is at 120 el.deg and the
+    rotor N-pole at 90 el.deg. With theta0=0 the "iq=5 A" point was really
+    id=-2.5 A, iq=4.33 A. theta0_deg='auto' (default) computes the offset
+    (-30 deg here). Check: torque peaks at 90 deg current angle.
+
+(j) Turns. The FEMM labels have 1 turn per coil side, so 5 A is 5 A-turns
+    against about 3,200 A-turns of magnet MMF. Use cmd.windingTurnsScale
+    (test default 100); the Lua script scales FEMM's current by the same
+    factor and its flux linkage back.
+
+(k) Flux linkage. Az in the stator is recovered as the stream function of
+    the branch fluxes (Az = 0 at the outer boundary, like FEMM). Circuit
+    linkage = turns*L*mean(Az) over each coil region (FEMM's definition),
+    per 180-degree sector.
+
+(l) FEMM script. Trig functions are wrapped so the script works whether
+    FEMM's Lua uses degrees (Lua 4.0 default) or radians. Gap field is
+    sampled with mo_getb at the MEC's annulus mid-radius (57.37 mm),
+    instead of mo_getgapb at the periodic-air-gap centre radius. id/iq,
+    theta0, turns and angles come from femm_operating_point.lua.
+
+(m) Comparison metrics. Signed air-gap flux over a whole sector (zero by
+    symmetry) and the relative torque error at a near-zero no-load torque
+    were removed. Sweep errors are normalised by the FEMM RMS value.
+
+
+2. RESULTS AGAINST motor.ans (no load, rotor angle 0)
+-----------------------------------------------------
+                                original*     corrected
+vector-B relative RMSE          14.0 %        4.0 %
+stator Az relative RMSE         n/a           0.55 %
+phase-A flux linkage            n/a           +0.4 %
+Arkkio torque (FEMM 0.275 N.m)  3.88 N.m      0.199 N.m
+nonlinear solve converged       no (20 it)    yes (22 it)
+* original run with only fix (a) applied.
+
+Remaining local errors are largest in the slot-opening Air (12 %) and the
+rotor iron (7 %). In the stator iron, magnets and air gap they are 0.5-2.5 %.
+
+
+3. RUN
+------
+To look at the circuit itself:  demo_plot_mec_network
+  or e.g. plot_mec_network(mec, [], struct('box',[52.6 56.2 14 17.6]))
+
+In MATLAB, from the repository root:
+  cd examples/motor
+  test_three_phase_mec          (adds ../../matlab to the path itself)
+Set turnsPerCoilSide at the top of the test to the real machine.
+The test also writes femm_operating_point.lua. Run femm_reference_sweep.lua
+in FEMM 4.2 in the same folder, then run the test again to compare.
+
+
+4. OPEN POINTS
+--------------
+- At no load the MEC predicts a 6-degree cogging torque that rises about
+  30 N.m per degree from the symmetric 0-deg position (31.8 N.m at
+  1.04 deg, per metre of stack). The
+  Maxwell-stress and co-energy torques agree, so this is what the network
+  predicts. FEMM has not been run at those angles, so the amplitude is
+  unverified. The FEMM sweep is the decisive check.
+- Rotor angles that are multiples of the ring pitch (180/2250 = 0.08 deg)
+  give one-to-one gap links; other angles use linear permeance
+  interpolation.
+- The periodic air-gap layer (0.27 mm) carries radial flux only. Tangential
+  strips are available (opts.gapTangentialLinks=true). They lowered the
+  stator Az error but raised the local gap-B error and barely changed
+  cogging, so they are off by default.
+- Stack depth: the files declare 1 m. Use opts.stackLengthOverride_m and the
+  same depth in FEMM for a real stack.
+- Octave cannot save the containers.Map inside mec; the test then saves the
+  other results. MATLAB saves everything.
